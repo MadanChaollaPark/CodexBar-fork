@@ -523,7 +523,7 @@ final class UsageStore {
         }
     }
 
-    func refresh(forceTokenUsage: Bool = false) async {
+    func refresh(forceTokenUsage: Bool = false, allowOpenAIWebRefresh: Bool = true) async {
         guard !self.isRefreshing else { return }
         self.prepareRefreshState()
         let refreshPhase: ProviderRefreshPhase = self.hasCompletedInitialRefresh ? .regular : .startup
@@ -563,11 +563,13 @@ final class UsageStore {
             // switch). Run this after Codex usage refresh so we don't accidentally scrape with stale credentials.
             self.syncOpenAIWebState()
             let refreshPolicy = OpenAIWebRefreshPolicyContext(
-                accessEnabled: self.isEnabled(.codex) &&
+                accessEnabled: allowOpenAIWebRefresh &&
+                    self.isEnabled(.codex) &&
                     self.settings.openAIWebAccessEnabled &&
                     self.settings.codexCookieSource.isEnabled,
                 batterySaverEnabled: self.settings.openAIWebBatterySaverEnabled,
-                force: forceTokenUsage)
+                force: forceTokenUsage,
+                interaction: ProviderInteractionContext.current)
             let shouldRefreshOpenAIWeb = Self.shouldRunOpenAIWebRefresh(refreshPolicy)
             self.openAIWebLogger.debug(
                 "OpenAI web refresh gate",
@@ -576,7 +578,7 @@ final class UsageStore {
                     "accessEnabled": refreshPolicy.accessEnabled ? "1" : "0",
                     "batterySaverEnabled": refreshPolicy.batterySaverEnabled ? "1" : "0",
                     "force": refreshPolicy.force ? "1" : "0",
-                    "interaction": ProviderInteractionContext.current == .userInitiated ? "user" : "background",
+                    "interaction": refreshPolicy.interaction == .userInitiated ? "user" : "background",
                     "phase": refreshPhase == .startup ? "startup" : "regular",
                 ])
             if shouldRefreshOpenAIWeb {

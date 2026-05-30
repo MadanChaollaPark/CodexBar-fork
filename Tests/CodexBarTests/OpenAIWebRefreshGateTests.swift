@@ -8,17 +8,30 @@ struct OpenAIWebRefreshGateTests {
         let shouldRun = UsageStore.shouldRunOpenAIWebRefresh(.init(
             accessEnabled: true,
             batterySaverEnabled: true,
-            force: false))
+            force: false,
+            interaction: .background))
 
         #expect(shouldRun == false)
     }
 
     @Test
-    func `Disabling battery saver restores normal OpenAI web refreshes`() {
+    func `Disabling battery saver allows normal background OpenAI web refreshes`() {
         let shouldRun = UsageStore.shouldRunOpenAIWebRefresh(.init(
             accessEnabled: true,
             batterySaverEnabled: false,
-            force: false))
+            force: false,
+            interaction: .background))
+
+        #expect(shouldRun == true)
+    }
+
+    @Test
+    func `Disabling battery saver allows user initiated OpenAI web refreshes`() {
+        let shouldRun = UsageStore.shouldRunOpenAIWebRefresh(.init(
+            accessEnabled: true,
+            batterySaverEnabled: false,
+            force: false,
+            interaction: .userInitiated))
 
         #expect(shouldRun == true)
     }
@@ -28,7 +41,8 @@ struct OpenAIWebRefreshGateTests {
         let shouldRun = UsageStore.shouldRunOpenAIWebRefresh(.init(
             accessEnabled: true,
             batterySaverEnabled: true,
-            force: true))
+            force: true,
+            interaction: .background))
 
         #expect(shouldRun == true)
     }
@@ -41,7 +55,7 @@ struct OpenAIWebRefreshGateTests {
     }
 
     @Test
-    func `Normal stale-submenu refresh still forces when battery saver is off`() {
+    func `Normal stale-submenu refresh can force when battery saver is off`() {
         let shouldForce = UsageStore.forceOpenAIWebRefreshForStaleRequest(batterySaverEnabled: false)
 
         #expect(shouldForce == true)

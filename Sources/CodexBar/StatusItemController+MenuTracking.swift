@@ -52,14 +52,20 @@ extension StatusItemController {
         guard self.menuNeedsRefresh(menu) else { return }
 
         let provider = self.menuProvider(for: menu)
-        self.populateMenu(menu, provider: provider)
-        self.markMenuFresh(menu)
+        _ = self.deferOpenParentMenuMutationIfTracking(
+            menu,
+            provider: provider,
+            reason: "tracked-menu-refresh")
     }
 
     private func removeOrphanedOpenMenuEntries(_ keys: [ObjectIdentifier]) {
         for key in keys {
             self.openMenus.removeValue(forKey: key)
             self.menuRefreshTasks.removeValue(forKey: key)?.cancel()
+            self.openMenuRebuildTasks.removeValue(forKey: key)?.cancel()
+            self.openMenuRebuildTokens.removeValue(forKey: key)
+            self.openMenuRebuildsClosingHostedSubviewMenus.remove(key)
+            self.highlightedMenuItems.removeValue(forKey: key)
             self.menuProviders.removeValue(forKey: key)
             self.menuVersions.removeValue(forKey: key)
         }

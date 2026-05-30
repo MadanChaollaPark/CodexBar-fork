@@ -15,6 +15,7 @@ struct OpenAIWebRefreshPolicyContext {
     let accessEnabled: Bool
     let batterySaverEnabled: Bool
     let force: Bool
+    let interaction: ProviderInteraction
 }
 
 // MARK: - OpenAI web lifecycle
@@ -1190,7 +1191,9 @@ extension UsageStore {
 extension UsageStore {
     nonisolated static func shouldRunOpenAIWebRefresh(_ context: OpenAIWebRefreshPolicyContext) -> Bool {
         guard context.accessEnabled else { return false }
-        return context.force || !context.batterySaverEnabled
+        if context.force { return true }
+        guard !context.batterySaverEnabled else { return false }
+        return true
     }
 
     nonisolated static func forceOpenAIWebRefreshForStaleRequest(batterySaverEnabled: Bool) -> Bool {

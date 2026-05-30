@@ -11,6 +11,7 @@ extension StatusItemController {
     private static let maxOverviewProviders = SettingsStore.mergedOverviewProviderLimit
     private static let overviewRowIdentifierPrefix = "overviewRow-"
     private static let defaultMenuOpenRefreshDelay: Duration = .seconds(1.2)
+    private static let slowMenuOpenThresholdSeconds: CFTimeInterval = 0.1
     #if DEBUG
     private static var menuOpenRefreshDelayForTesting: Duration = .seconds(1.2)
     static func setMenuOpenRefreshDelayForTesting(_ delay: Duration) {
@@ -74,11 +75,26 @@ extension StatusItemController {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
-        if self.isHostedSubviewMenu(menu) {
+        let openStartedAt = CACurrentMediaTime()
+        let isHostedSubview = self.isHostedSubviewMenu(menu)
+        defer {
+            let elapsed = CACurrentMediaTime() - openStartedAt
+            if elapsed >= Self.slowMenuOpenThresholdSeconds {
+                self.menuLogger.warning(
+                    "Slow menu open",
+                    metadata: [
+                        "durationMs": String(format: "%.1f", elapsed * 1_000),
+                        "hostedSubview": isHostedSubview ? "1" : "0",
+                        "itemCount": "\(menu.items.count)",
+                    ])
+            }
+        }
+
+        if isHostedSubview {
             self.hydrateHostedSubviewMenuIfNeeded(menu)
             self.refreshHostedSubviewHeights(in: menu)
             if Self.menuRefreshEnabled, self.isOpenAIWebSubviewMenu(menu) {
-                self.store.requestOpenAIDashboardRefreshIfStale(reason: "submenu open")
+                self.deferOpenAIWebRefreshUntilMenuInteractionEnds(reason: "submenu open")
             }
             if Self.menuRefreshEnabled {
                 // Intentionally skip open-menu tracking when refresh is disabled (tests).
@@ -131,6 +147,7 @@ extension StatusItemController {
         if wasHostedSubviewMenu {
             self.refreshOpenMenusIfNeeded()
         }
+        self.applyDeferredMenuWorkAfterTrackingIfNeeded(reason: wasHostedSubviewMenu ? "submenu-close" : "menu-close")
     }
 
     func forgetClosedMenu(_ menu: NSMenu) {
@@ -138,6 +155,12 @@ extension StatusItemController {
 
         self.openMenus.removeValue(forKey: key)
         self.menuRefreshTasks.removeValue(forKey: key)?.cancel()
+        self.openMenuRebuildTasks.removeValue(forKey: key)?.cancel()
+        self.openMenuRebuildTokens.removeValue(forKey: key)
+        self.openMenuRebuildsClosingHostedSubviewMenus.remove(key)
+        if let highlightedView = self.highlightedMenuItems.removeValue(forKey: key)?.view {
+            (highlightedView as? MenuCardHighlighting)?.setHighlighted(false)
+        }
 
         let isPersistentMenu = menu === self.mergedMenu ||
             menu === self.fallbackMenu ||
@@ -146,15 +169,22 @@ extension StatusItemController {
             self.menuProviders.removeValue(forKey: key)
             self.menuVersions.removeValue(forKey: key)
         }
-        for menuItem in menu.items {
-            (menuItem.view as? MenuCardHighlighting)?.setHighlighted(false)
-        }
     }
 
     func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
-        for menuItem in menu.items {
-            let highlighted = menuItem == item && menuItem.isEnabled
-            (menuItem.view as? MenuCardHighlighting)?.setHighlighted(highlighted)
+        let key = ObjectIdentifier(menu)
+        let previous = self.highlightedMenuItems[key]
+        guard previous !== item else { return }
+
+        if let previous {
+            (previous.view as? MenuCardHighlighting)?.setHighlighted(false)
+        }
+
+        if let item, item.isEnabled {
+            self.highlightedMenuItems[key] = item
+            (item.view as? MenuCardHighlighting)?.setHighlighted(true)
+        } else {
+            self.highlightedMenuItems.removeValue(forKey: key)
         }
     }
 
@@ -957,14 +987,17 @@ extension StatusItemController {
                 guard let self, let menu else { return nil }
                 self.settings.setActiveTokenAccountIndex(index, for: display.provider)
                 self.applyIcon(phase: nil)
-                self.deferSwitcherMenuRebuildIfStillVisible(menu, provider: display.provider)
+                self.invalidateMenus(refreshOpenMenus: true)
                 return Task { @MainActor [weak self, weak menu] in
                     guard let self else { return }
                     await ProviderInteractionContext.$current.withValue(.userInitiated) {
                         await self.store.refreshProvider(display.provider)
                     }
                     guard let menu else { return }
-                    self.refreshOpenMenuIfStillVisible(menu, provider: display.provider)
+                    self.markOpenMenuDirtyIfStillVisible(
+                        menu,
+                        provider: display.provider,
+                        reason: "token-account-refresh-complete")
                 }
             })
         let item = NSMenuItem()
@@ -996,8 +1029,8 @@ extension StatusItemController {
     private func handleCodexVisibleAccountSelection(_ account: CodexVisibleAccount, menu: NSMenu?) -> Bool {
         let visibleAccountID = account.id
         self.settings.selectDisplayedCodexVisibleAccount(account)
-        if self.store.prepareCodexAccountScopedRefreshIfNeeded(), let menu {
-            self.deferSwitcherMenuRebuildIfStillVisible(menu, provider: .codex)
+        if self.store.prepareCodexAccountScopedRefreshIfNeeded(), menu != nil {
+            self.invalidateMenus(refreshOpenMenus: true)
         }
         Task { @MainActor in
             await ProviderInteractionContext.$current.withValue(.userInitiated) {
@@ -1009,14 +1042,17 @@ extension StatusItemController {
                         else {
                             return
                         }
-                        self.refreshOpenMenuIfStillVisible(menu, provider: .codex)
+                        self.markOpenMenuDirtyIfStillVisible(
+                            menu,
+                            provider: .codex,
+                            reason: "codex-account-refresh-phase")
                     })
             }
         }
         return true
     }
 
-    private func resolvedMenuProvider(enabledProviders: [UsageProvider]? = nil) -> UsageProvider? {
+    func resolvedMenuProvider(enabledProviders: [UsageProvider]? = nil) -> UsageProvider? {
         let enabled = enabledProviders ?? self.store.enabledProvidersForDisplay()
         if enabled.isEmpty { return .codex }
         if let selected = self.selectedMenuProvider, enabled.contains(selected) {
@@ -1070,21 +1106,15 @@ extension StatusItemController {
         self.openMenus.values.contains { self.isHostedSubviewMenu($0) }
     }
 
-    func refreshOpenMenuIfStillVisible(_ menu: NSMenu, provider: UsageProvider?) {
-        self.rebuildOpenMenuIfStillVisible(menu, provider: provider)
-        Task { @MainActor [weak self, weak menu] in
-            guard let self, let menu else { return }
-            #if DEBUG
-            if let override = self._test_openMenuRefreshYieldOverride {
-                await override()
-            } else {
-                await Task.yield()
-            }
-            #else
-            await Task.yield()
-            #endif
-            self.rebuildOpenMenuIfStillVisible(menu, provider: provider)
-        }
+    func markOpenMenuDirtyIfStillVisible(
+        _ menu: NSMenu,
+        provider: UsageProvider?,
+        reason: String)
+    {
+        _ = self.deferOpenParentMenuMutationIfTracking(
+            menu,
+            provider: provider,
+            reason: reason)
     }
 
     func rebuildOpenMenuIfStillVisible(_ menu: NSMenu, provider: UsageProvider?) {
@@ -1101,8 +1131,8 @@ extension StatusItemController {
     private func scheduleOpenMenuRefresh(for menu: NSMenu) {
         // Kick off a refresh on open (non-forced) and re-check after a delay.
         // NEVER block menu opening with network requests.
-        if !self.store.isRefreshing {
-            self.refreshStore(forceTokenUsage: false, refreshOpenMenusWhenComplete: false)
+        if self.shouldStartRefreshOnMenuOpen(for: menu) {
+            self.deferRefreshStoreUntilMenuInteractionEnds(reason: "menu-open")
         }
         let key = ObjectIdentifier(menu)
         self.menuRefreshTasks[key]?.cancel()
@@ -1121,7 +1151,25 @@ extension StatusItemController {
             let retryMissingSnapshotCount = retryProviders.count { self.store.snapshot(for: $0) == nil }
             let willRetryRefresh = retryStaleProviderCount > 0 || retryMissingSnapshotCount > 0
             guard willRetryRefresh else { return }
-            self.refreshStore(forceTokenUsage: false, refreshOpenMenusWhenComplete: false)
+            self.deferRefreshStoreUntilMenuInteractionEnds(reason: "menu-open-retry")
+        }
+    }
+
+    func shouldStartRefreshOnMenuOpen(for menu: NSMenu, now: Date = Date()) -> Bool {
+        guard !self.store.isRefreshing else { return false }
+        let providersToCheck = self.delayedRefreshRetryProviders(for: menu)
+        guard !providersToCheck.isEmpty else { return false }
+
+        if providersToCheck.contains(where: { provider in
+            self.store.isStale(provider: provider) || self.store.snapshot(for: provider) == nil
+        }) {
+            return true
+        }
+
+        guard let refreshInterval = self.settings.refreshFrequency.seconds else { return false }
+        return providersToCheck.contains { provider in
+            guard let updatedAt = self.store.snapshot(for: provider)?.updatedAt else { return true }
+            return now.timeIntervalSince(updatedAt) >= refreshInterval
         }
     }
 

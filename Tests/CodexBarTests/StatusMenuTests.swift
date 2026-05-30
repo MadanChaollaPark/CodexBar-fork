@@ -521,7 +521,7 @@ struct StatusMenuTests {
     }
 
     @Test
-    func `open merged menu rebuilds switcher when usage bars mode changes`() {
+    func `open merged menu defers switcher rebuild when usage bars mode changes`() {
         self.disableMenuCardsForTesting()
         let settings = self.makeSettings()
         settings.statusChecksEnabled = false
@@ -559,6 +559,7 @@ struct StatusMenuTests {
         let initialSwitcher = menu.items.first?.view as? ProviderSwitcherView
         #expect(initialSwitcher != nil)
         let initialSwitcherID = initialSwitcher.map(ObjectIdentifier.init)
+        let openedVersion = controller.menuVersions[ObjectIdentifier(menu)]
 
         settings.usageBarsShowUsed = true
         controller.handleProviderConfigChange(reason: "usageBarsShowUsed")
@@ -566,7 +567,18 @@ struct StatusMenuTests {
         let updatedSwitcher = menu.items.first?.view as? ProviderSwitcherView
         #expect(updatedSwitcher != nil)
         if let initialSwitcherID, let updatedSwitcher {
-            #expect(initialSwitcherID != ObjectIdentifier(updatedSwitcher))
+            #expect(initialSwitcherID == ObjectIdentifier(updatedSwitcher))
+        }
+        #expect(controller.menuVersions[ObjectIdentifier(menu)] == openedVersion)
+        #expect(controller.menuContentVersion != openedVersion)
+
+        controller.menuDidClose(menu)
+        controller.menuWillOpen(menu)
+
+        let reopenedSwitcher = menu.items.first?.view as? ProviderSwitcherView
+        #expect(reopenedSwitcher != nil)
+        if let initialSwitcherID, let reopenedSwitcher {
+            #expect(initialSwitcherID != ObjectIdentifier(reopenedSwitcher))
         }
     }
 

@@ -86,6 +86,16 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
     var fallbackMenu: NSMenu?
     var openMenus: [ObjectIdentifier: NSMenu] = [:]
     var menuRefreshTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+    var openMenuRebuildTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+    var openMenuRebuildTokens: [ObjectIdentifier: Int] = [:]
+    var openMenuRebuildTokenCounter = 0
+    var openMenuRebuildsClosingHostedSubviewMenus: Set<ObjectIdentifier> = []
+    var highlightedMenuItems: [ObjectIdentifier: NSMenuItem] = [:]
+    var deferredMenuOpenRefreshPending = false
+    var deferredOpenAIWebRefreshPending = false
+    var deferredMenuRefreshTask: Task<Void, Never>?
+    var persistentMenuPrewarmTask: Task<Void, Never>?
+    var mainRunLoopStallMonitor: MainRunLoopStallMonitor?
     #if DEBUG
     var onDelayedMenuRefreshAttemptForTesting: (() -> Void)?
     var isReleasedForTesting = false
@@ -277,6 +287,7 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
         // Status items for individual providers are now created lazily in updateVisibility()
         super.init()
         self.wireBindings()
+        self.startResponsiveMenuSupportIfNeeded()
         self.updateVisibility()
         self.updateIcons()
         self.scheduleStartupStatusItemVisibilityCheck()
@@ -470,24 +481,12 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
         self.menuContentVersion &+= 1
         guard Self.menuRefreshEnabled else { return }
         if !self.openMenus.isEmpty {
-            guard refreshOpenMenus else { return }
-            self.refreshOpenMenusAllowingParentRebuild()
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                // AppKit can ignore menu mutations while tracking; retry on the next run loop.
-                await Task.yield()
-                self.refreshOpenMenusAllowingParentRebuild()
+            if refreshOpenMenus {
+                self.markOpenParentMenusDirtyDuringTracking(reason: "invalidate")
             }
             return
         }
-        self.refreshOpenMenusIfNeeded()
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            // AppKit can ignore menu mutations while tracking; retry on the next run loop.
-            await Task.yield()
-            guard self.openMenus.isEmpty else { return }
-            self.refreshOpenMenusIfNeeded()
-        }
+        self.schedulePersistentMenuPrewarm(reason: "invalidate")
     }
 
     private func shouldRefreshOpenMenusForProviderSwitcher() -> Bool {
@@ -717,6 +716,10 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
             self.menuVersions.removeValue(forKey: menuID)
             self.openMenus.removeValue(forKey: menuID)
             self.menuRefreshTasks.removeValue(forKey: menuID)?.cancel()
+            self.openMenuRebuildTasks.removeValue(forKey: menuID)?.cancel()
+            self.openMenuRebuildTokens.removeValue(forKey: menuID)
+            self.openMenuRebuildsClosingHostedSubviewMenus.remove(menuID)
+            self.highlightedMenuItems.removeValue(forKey: menuID)
         }
 
         guard let item = self.statusItems.removeValue(forKey: provider) else { return }
@@ -766,6 +769,19 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
             task.cancel()
         }
         self.menuRefreshTasks.removeAll(keepingCapacity: false)
+        for task in self.openMenuRebuildTasks.values {
+            task.cancel()
+        }
+        self.openMenuRebuildTasks.removeAll(keepingCapacity: false)
+        self.openMenuRebuildTokens.removeAll(keepingCapacity: false)
+        self.openMenuRebuildsClosingHostedSubviewMenus.removeAll(keepingCapacity: false)
+        self.highlightedMenuItems.removeAll(keepingCapacity: false)
+        self.deferredMenuRefreshTask?.cancel()
+        self.deferredMenuRefreshTask = nil
+        self.persistentMenuPrewarmTask?.cancel()
+        self.persistentMenuPrewarmTask = nil
+        self.mainRunLoopStallMonitor?.stop()
+        self.mainRunLoopStallMonitor = nil
         self.openMenus.removeAll(keepingCapacity: false)
         self.menuProviders.removeAll(keepingCapacity: false)
         self.menuVersions.removeAll(keepingCapacity: false)
@@ -793,6 +809,12 @@ final class StatusItemController: NSObject, NSMenuDelegate, StatusItemControllin
         self.blinkTask?.cancel()
         self.loginTask?.cancel()
         self.screenChangeVisibilityTask?.cancel()
+        self.deferredMenuRefreshTask?.cancel()
+        self.persistentMenuPrewarmTask?.cancel()
+        let mainRunLoopStallMonitor = self.mainRunLoopStallMonitor
+        Task { @MainActor in
+            mainRunLoopStallMonitor?.stop()
+        }
         self.pendingScreenChangePreviousCount = nil
         NotificationCenter.default.removeObserver(self)
     }

@@ -4,10 +4,17 @@ import CodexBarCore
 extension StatusItemController: StatusItemMenuPersistentActionDelegate {
     // MARK: - Actions reachable from menus
 
-    func refreshStore(forceTokenUsage: Bool, refreshOpenMenusWhenComplete: Bool = true) {
+    func refreshStore(
+        forceTokenUsage: Bool,
+        refreshOpenMenusWhenComplete: Bool = true,
+        interaction: ProviderInteraction = .userInitiated,
+        allowOpenAIWebRefresh: Bool = true)
+    {
         Task {
-            await ProviderInteractionContext.$current.withValue(.userInitiated) {
-                await self.store.refresh(forceTokenUsage: forceTokenUsage)
+            await ProviderInteractionContext.$current.withValue(interaction) {
+                await self.store.refresh(
+                    forceTokenUsage: forceTokenUsage,
+                    allowOpenAIWebRefresh: allowOpenAIWebRefresh)
                 self.store.scheduleStorageFootprintRefreshForOverview(force: true)
                 if refreshOpenMenusWhenComplete {
                     self.refreshOpenMenusAfterExplicitStoreAction()
